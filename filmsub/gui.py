@@ -111,6 +111,8 @@ class App(tk.Tk):
         ttk.Button(bar, text="Добавить папку…", command=self.pick_folder).pack(side="left", padx=6)
         ttk.Button(bar, text="Убрать выбранные", command=self.remove_selected).pack(side="left")
         ttk.Button(bar, text="Очистить", command=self.clear_list).pack(side="left", padx=6)
+        self.subtitle_search_btn = ttk.Button(bar, text="Найти субтитры…", command=self.open_subtitle_search)
+        self.subtitle_search_btn.pack(side="left", padx=6)
         self.engine_lbl = ttk.Label(f, style="Hint.TLabel", cursor="hand2")
         self.engine_lbl.pack(anchor="w", pady=(6, 0))
         self.engine_lbl.bind("<Button-1>", lambda e: self.nb.select(self.tab_set))
@@ -856,7 +858,7 @@ class App(tk.Tk):
     # ------------------------------------------------------------- запуск
     def _launch(self, target, *args):
         self.stop_event.clear()
-        for b in (self.start_btn, self.sync_btn, self.cmp_btn, self.film_btn, self.rev_btn):
+        for b in (self.start_btn, self.sync_btn, self.cmp_btn, self.film_btn, self.rev_btn, self.subtitle_search_btn):
             b.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.pb["value"] = 0
@@ -1083,6 +1085,45 @@ class App(tk.Tk):
         except SyncError as e:
             self.q.put(("log", f"  ✖ {e}"))
             return False
+
+    def open_subtitle_search(self):
+        if self.worker:
+            return
+        from .gui_opensubtitles import SearchDialog
+        jobs = self._selected_jobs()
+        if len(jobs) > 1:
+            messagebox.showinfo("FilmSub", "Выберите один фильм для поиска субтитров.", parent=self)
+            return
+        iid, path = jobs[0] if jobs else (None, None)
+        source = (self._video_for(path, self.s) if path else None) or self._pick_film(self, path or self.s.last_dir)
+        if not source:
+            return
+        if not os.path.exists(source):
+            messagebox.showerror("FilmSub", "Файл или папка фильма недоступны.", parent=self)
+            return
+        dialog = SearchDialog(self, source, self.s.opensubtitles_api_key)
+        self.wait_window(dialog)
+        self.s.opensubtitles_api_key = dialog.api_key.get().strip()
+        if dialog.saved:
+            saved = str(dialog.saved.resolve())
+            key = os.path.normcase(saved)
+            self.s.video_map[key] = os.path.abspath(source)
+            source_key = os.path.normcase(os.path.abspath(source))
+            if iid and path and os.path.normcase(os.path.abspath(path)) == source_key:
+                # Фильм и скачанный SRT — одно задание, с выбранным источником перевода.
+                self.items[iid] = saved
+                self.tv.item(iid, values=(os.path.basename(saved), os.path.dirname(saved), "ожидает"), tags=())
+            else:
+                self.add_paths([saved])
+                iid = next((row for row, file in self.items.items() if file == saved), None)
+            if iid:
+                self.tv.selection_set(iid)
+                self.tv.see(iid)
+            self.log(f"Скачаны английские субтитры: {saved}")
+        try:
+            save_settings(self.s)
+        except OSError as exc:
+            self.log(f"Не удалось сохранить настройки: {exc}")
 
     def _video_for(self, path: str, s: Settings) -> str | None:
         """Фильм для файла: сам файл, фильм с тем же именем рядом или указанный раньше вручную."""
@@ -1448,7 +1489,7 @@ class App(tk.Tk):
                 elif kind == "finished":
                     self.refresh_balances(save=False)
                     self.worker = None
-                    for b in (self.start_btn, self.sync_btn, self.cmp_btn, self.film_btn, self.rev_btn):
+                    for b in (self.start_btn, self.sync_btn, self.cmp_btn, self.film_btn, self.rev_btn, self.subtitle_search_btn):
                         b.configure(state="normal")
                     self.stop_btn.configure(state="disabled")
                     stopped = self.stop_event.is_set()
