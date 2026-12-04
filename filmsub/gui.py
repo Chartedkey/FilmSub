@@ -18,7 +18,7 @@ from .balance import BalanceError, fetch_balance
 from .api import PROVIDERS, ApiError, ChatClient, list_openrouter_models, openrouter_model_info
 from .gui_review import ReviewPanel
 from .review import ReviewError, estimate, find_english_for, is_russian_file, run_review, variant_choices
-from .config import Settings, load_settings, save_settings
+from .config import Settings, load_settings, remember_translation, save_settings
 from .compare import run_compare
 from .glossary import Glossary, load_base, normalize
 from .sync import SyncCancelled, SyncError, download_tools, find_tools, find_video_for, sync_subtitles
@@ -72,7 +72,8 @@ class App(tk.Tk):
         self._build_settings()
         self.rev = ReviewPanel(self.tab_rev, on_check=self._review_files, on_stop=self.stop,
                                get_encoding=lambda: self.s.encoding, log=self.log,
-                               model_label=self._review_model_label)
+                               model_label=self._review_model_label, get_settings=lambda: self.s,
+                               on_saved=self._remember_translation)
         self.rev.pack(fill="both", expand=True)
         nb.bind("<<NotebookTabChanged>>", lambda e: self._on_tab())
         self._load_into_widgets()
@@ -227,6 +228,10 @@ class App(tk.Tk):
         return f"Модель-редактор: {model}{price} (сменить — в Настройках)"
 
     def _on_tab(self):
+        if hasattr(self, "v_reviewed_dir") and self.nb.select() != str(self.tab_set):
+            directories = (self.v_subtitles_dir.get().strip(), self.v_reviewed_dir.get().strip())
+            if directories != (self.s.subtitles_dir, self.s.reviewed_dir):
+                self.collect_settings()
         if (hasattr(self, "v_management_key") and hasattr(self, "v_rkey")
                 and self._balance_credentials is not None and self.nb.select() == str(self.tab_main)
                 and self._balance_keys() != self._balance_credentials):
@@ -505,6 +510,20 @@ class App(tk.Tk):
                         variable=self.v_syncafter).grid(row=4, column=0, columnspan=4, sticky="w",
                                                          pady=(8, 0))
 
+        self.v_subtitles_dir = tk.StringVar()
+        self.v_reviewed_dir = tk.StringVar()
+        for row, text, variable in (
+                (5, "Скачанные SRT и первые переводы", self.v_subtitles_dir),
+                (6, "Исправленные переводы после проверки", self.v_reviewed_dir)):
+            picker = ttk.Frame(g3)
+            ttk.Label(picker, text=text).pack(anchor="w")
+            ttk.Entry(picker, textvariable=variable).pack(side="left", fill="x", expand=True)
+            ttk.Button(picker, text="Выбрать папку…",
+                       command=lambda v=variable: self._pick_output_folder(v)).pack(side="left", padx=(6, 0))
+            picker.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        ttk.Label(g3, text="Пустое поле — сохранять файлы рядом с исходником.",
+                  style="Hint.TLabel").grid(row=7, column=0, columnspan=4, sticky="w")
+
         # --- Проверка перевода ---
         g5 = ttk.LabelFrame(f, text="Проверка перевода (кнопка «Оценить перевод…»)", padding=10)
         g5.grid(row=4, column=0, sticky="we", pady=(10, 0))
@@ -571,6 +590,8 @@ class App(tk.Tk):
         self.v_glossary.set(s.use_glossary)
         self.v_cmpsize.set(str(s.compare_size))
         self.v_syncafter.set(s.sync_after)
+        self.v_subtitles_dir.set(s.subtitles_dir)
+        self.v_reviewed_dir.set(s.reviewed_dir)
         self.v_voices.set(s.detect_voices)
         self.v_voicelab.set(s.save_voice_labels)
         self.v_rkey.set(s.keys.get("OpenRouter", ""))
@@ -607,6 +628,19 @@ class App(tk.Tk):
         except ValueError:
             return default
 
+    def _pick_output_folder(self, variable):
+        folder = filedialog.askdirectory(parent=self, initialdir=variable.get() or None)
+        if folder:
+            variable.set(folder)
+            self.collect_settings()
+
+    def _remember_translation(self, output, source):
+        remember_translation(self.s, output, source)
+        try:
+            save_settings(self.s)
+        except OSError as exc:
+            self.log(f"Не удалось сохранить связь с исходником: {exc}")
+
     def collect_settings(self) -> Settings:
         self._store_provider_fields()
         s = self.s
@@ -628,6 +662,9 @@ class App(tk.Tk):
         s.use_glossary = self.v_glossary.get()
         s.compare_size = max(30, min(600, self._num(self.v_cmpsize, 150, int)))
         s.sync_after = self.v_syncafter.get()
+        for setting, variable in (("subtitles_dir", self.v_subtitles_dir), ("reviewed_dir", self.v_reviewed_dir)):
+            folder = variable.get().strip()
+            setattr(s, setting, os.path.abspath(os.path.expanduser(folder)) if folder else "")
         s.detect_voices = self.v_voices.get()
         s.save_voice_labels = self.v_voicelab.get()
         # ключ OpenRouter один: при сервисе OpenRouter главное поле, иначе поле проверки
@@ -782,7 +819,7 @@ class App(tk.Tk):
         for p in files:
             if os.path.normcase(p) in existing:
                 continue
-            status = "готово ранее" if os.path.exists(output_path_for(p)) else "ожидает"
+            status = "готово ранее" if os.path.exists(output_path_for(p, self.s)) else "ожидает"
             iid = self.tv.insert("", "end", values=(os.path.basename(p), os.path.dirname(p), status),
                                  tags=("skip",) if status == "готово ранее" else ())
             self.items[iid] = p
@@ -917,13 +954,13 @@ class App(tk.Tk):
         iid, path = jobs[0]
         if is_russian_file(path):
             ru = path
-            en = find_english_for(path)
+            en = find_english_for(path, self.s)
             if not en:
                 messagebox.showinfo("FilmSub", "Рядом с русскими субтитрами не нашлось английского оригинала. "
                                                "Укажите его на вкладке «Проверка».")
         else:
             en = path
-            files = variant_choices(path)
+            files = variant_choices(path, self.s)
             if not files:
                 messagebox.showinfo("FilmSub", "У этого фильма ещё нет русских субтитров — сначала переведите "
                                                "его или укажите файл перевода на вкладке «Проверка».")
@@ -1101,7 +1138,7 @@ class App(tk.Tk):
         if not os.path.exists(source):
             messagebox.showerror("FilmSub", "Файл или папка фильма недоступны.", parent=self)
             return
-        dialog = SearchDialog(self, source, self.s.opensubtitles_api_key)
+        dialog = SearchDialog(self, source, self.s.opensubtitles_api_key, self.s.subtitles_dir)
         self.wait_window(dialog)
         self.s.opensubtitles_api_key = dialog.api_key.get().strip()
         if dialog.saved:
@@ -1127,18 +1164,16 @@ class App(tk.Tk):
 
     def _video_for(self, path: str, s: Settings) -> str | None:
         """Фильм для файла: сам файл, фильм с тем же именем рядом или указанный раньше вручную."""
-        v = find_video_for(path)
-        if v:
-            return v
         v = s.video_map.get(os.path.normcase(os.path.abspath(path)))
         if v and os.path.exists(v):
             return v
         if is_russian_file(path):
-            # для русского файла (в том числе .ru.v2.srt) — фильм английского оригинала рядом
-            en = find_english_for(path)
+            en = find_english_for(path, s)
             if en and os.path.normcase(en) != os.path.normcase(path):
-                return find_video_for(en) or self._video_for(en, s)
-        return None
+                video = self._video_for(en, s)
+                if video:
+                    return video
+        return find_video_for(path)
 
     def _pick_film(self, parent, path):
         kind = messagebox.askyesnocancel(
@@ -1271,7 +1306,12 @@ class App(tk.Tk):
 
     def _sync_one(self, iid, path, s: Settings, out: str | None = None) -> str:
         """Синхронизирует .ru.srt этого фильма (или выбранный русский файл, например .ru.v2.srt)."""
-        out = out or (path if is_russian_file(path) else output_path_for(path))
+        if out is None:
+            out = path if is_russian_file(path) else output_path_for(path, s)
+            if not os.path.isfile(out) and not is_russian_file(path):
+                legacy = output_path_for(path)
+                if os.path.isfile(legacy):
+                    out = legacy
         if not os.path.exists(out):
             self.q.put(("log", f"  Нет файла {os.path.basename(out)} — сначала переведите фильм"))
             return "нет .ru.srt"
@@ -1343,13 +1383,13 @@ class App(tk.Tk):
             messagebox.showinfo("FilmSub", "Добавьте фильмы или субтитры для перевода.")
             return
         mode = s.existing_mode
-        existing = [p for _, p in jobs if os.path.exists(output_path_for(p))]
+        existing = [p for _, p in jobs if os.path.exists(output_path_for(p, s))]
         if existing and mode == "ask":
             mode = self.ask_existing(existing)
             if mode is None:
                 return
         if s.prompt_style == "new" and s.detect_voices:
-            todo = [p for _, p in jobs if not (mode == "skip" and os.path.exists(output_path_for(p)))]
+            todo = [p for _, p in jobs if not (mode == "skip" and os.path.exists(output_path_for(p, s)))]
             missing = [p for p in todo if not self._video_for(p, s)]
             if missing and not self.ask_videos(missing, s):
                 return
@@ -1363,7 +1403,7 @@ class App(tk.Tk):
         dlg.resizable(False, False)
         frm = ttk.Frame(dlg, padding=16)
         frm.pack(fill="both")
-        names = "\n".join("• " + os.path.basename(output_path_for(p)) for p in paths[:6])
+        names = "\n".join("• " + os.path.basename(output_path_for(p, self.s)) for p in paths[:6])
         if len(paths) > 6:
             names += f"\n… и ещё {len(paths) - 6}"
         ttk.Label(frm, text=f"Для {len(paths)} из выбранных фильмов русские субтитры уже есть:\n\n{names}"
@@ -1444,6 +1484,7 @@ class App(tk.Tk):
             total_cost += tr.cost()
             st = res.get("status")
             if st == "done":
+                self.q.put(("translation_saved", res["output"], path))
                 cost = tr.cost()
                 label = "готово" + (f" · ${cost:.2f}" if cost >= 0.005 else "")
                 if res.get("failed"):
@@ -1472,7 +1513,9 @@ class App(tk.Tk):
             while True:
                 msg = self.q.get_nowait()
                 kind = msg[0]
-                if kind == "balance":
+                if kind == "translation_saved":
+                    self._remember_translation(*msg[1:])
+                elif kind == "balance":
                     self._show_balance(*msg[1:])
                 elif kind == "log":
                     self.log(msg[1])

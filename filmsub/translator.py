@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from .api import ApiError, ChatClient, Usage
-from .config import Settings, app_dir
+from .config import Settings, app_dir, path_key, remember_translation, source_key
 from .glossary import Entry, Glossary, format_hints, parse_glossary_block, parse_meta
 from .mkv import MkvError, pick_english_track, read_mkv_subtitles
 from .srt import POS_TAG_RE, Cue, read_srt, strip_sdh, write_srt
@@ -39,11 +39,11 @@ def is_russian_variant(path: str) -> bool:
     return bool(_VARIANT_RE.search(os.path.splitext(path)[0]))
 
 
-def alt_output_path(path: str) -> str:
+def alt_output_path(path: str, settings: Settings | None = None) -> str:
     """Свободное имя для второго варианта перевода: Фильм.ru.v2.srt, Фильм.ru.v3.srt…"""
-    base, _ = _split_name(path)
+    base = output_path_for(path, settings)[:-len(".ru.srt")]
     n = 2
-    while os.path.exists(f"{base}.ru.v{n}.srt"):
+    while os.path.lexists(f"{base}.ru.v{n}.srt"):
         n += 1
     return f"{base}.ru.v{n}.srt"
 
@@ -63,8 +63,16 @@ def _split_name(path: str) -> tuple[str, list[str]]:
     return base, tokens
 
 
-def output_path_for(path: str) -> str:
+def output_path_for(path: str, settings: Settings | None = None) -> str:
     base, _ = _split_name(path)
+    if settings and settings.subtitles_dir:
+        base = os.path.join(settings.subtitles_dir, os.path.basename(base))
+        target = base + ".ru.srt"
+        owner = settings.translation_sources.get(path_key(target))
+        if owner and source_key(settings, owner) != source_key(settings, path):
+            # Два разных фильма могут иметь одинаковое имя в общей папке.
+            suffix = hashlib.sha256(source_key(settings, path).encode("utf-8")).hexdigest()[:12]
+            base += "." + suffix
     return base + ".ru.srt"
 
 
@@ -86,9 +94,16 @@ def film_title_hint(path: str) -> str:
     return name.strip(" -([")
 
 
-def find_sidecar_srt(video_path: str) -> str | None:
+def find_sidecar_srt(video_path: str, settings: Settings | None = None) -> str | None:
     folder = os.path.dirname(video_path) or "."
     base = os.path.splitext(os.path.basename(video_path))[0].lower()
+    if settings and settings.subtitles_dir:
+        candidates = [candidate for candidate, video in settings.video_map.items()
+                      if path_key(video) == path_key(video_path)
+                      and path_key(os.path.dirname(candidate)) == path_key(settings.subtitles_dir)
+                      and candidate.lower().endswith(".en.srt") and os.path.isfile(candidate)]
+        if candidates:
+            return candidates[-1]
     best = None
     try:
         names = os.listdir(folder)
@@ -140,7 +155,7 @@ class Source:
 def load_source(path: str, settings: Settings, log, progress=None, choose_subtitles=None,
                 ensure_tools=None, stop_flag=None) -> Source | None:
     ext = os.path.splitext(path)[1].lower()
-    out = output_path_for(path)
+    out = output_path_for(path, settings)
 
     if ext in SUB_EXT:
         _, tokens = _split_name(path)
@@ -165,7 +180,7 @@ def load_source(path: str, settings: Settings, log, progress=None, choose_subtit
     if choose_subtitles is not None:
         return _choose_source(path, settings, log, progress, choose_subtitles, ensure_tools, stop_flag)
 
-    side = find_sidecar_srt(path)
+    side = find_sidecar_srt(path, settings)
     if side:
         side_cues = read_srt(side)
         if text_language(side_cues) == "ru":
@@ -209,7 +224,7 @@ def load_source(path: str, settings: Settings, log, progress=None, choose_subtit
 
 def _choose_source(path, settings, log, progress, choose_subtitles, ensure_tools, stop_flag):
     from .embedded import SubtitleError, SubtitleCancelled, media_tools, list_tracks, extract
-    side = find_sidecar_srt(path)
+    side = find_sidecar_srt(path, settings)
     side_cues = read_srt(side) if side else []
     if side_cues and text_language(side_cues) == "ru":
         side_cues = []
@@ -220,7 +235,7 @@ def _choose_source(path, settings, log, progress, choose_subtitles, ensure_tools
             tools = media_tools()
         if not tools and side_cues:
             log("  ffmpeg недоступен — использую английский SRT рядом с фильмом")
-            return Source(side_cues, f"файл {os.path.basename(side)}", output_path_for(path))
+            return Source(side_cues, f"файл {os.path.basename(side)}", output_path_for(path, settings))
     try:
         tracks = list_tracks(path, tools)
         options = [t for t in tracks if t.is_text]
@@ -240,7 +255,7 @@ def _choose_source(path, settings, log, progress, choose_subtitles, ensure_tools
         if selected is None:
             raise SubtitleError("Выбранная дорожка субтитров отсутствует")
         if number == -1:
-            return Source(side_cues, f"файл {os.path.basename(side)}", output_path_for(path))
+            return Source(side_cues, f"файл {os.path.basename(side)}", output_path_for(path, settings))
         if selected.is_russian:
             log("  Выбрана русская дорожка — перевод на русский не нужен")
             return None
@@ -252,7 +267,7 @@ def _choose_source(path, settings, log, progress, choose_subtitles, ensure_tools
         if text_language(cues) == "ru":
             log("  В выбранной дорожке русский текст — перевод на русский не нужен")
             return None
-        return Source(cues, f"дорожка {selected.describe()}", output_path_for(path), selected.language)
+        return Source(cues, f"дорожка {selected.describe()}", output_path_for(path, settings), selected.language)
     except SubtitleCancelled:
         raise
     except (SubtitleError, MkvError, OSError) as e:
@@ -744,7 +759,9 @@ class FileTranslator:
         """existing — что делать, если перевод уже есть: overwrite (с копией старого), alt (сохранить
         вторым вариантом Фильм.ru.v2.srt) или skip. По умолчанию — из настроек."""
         self.log(f"▶ {os.path.basename(path)}")
-        out = output_path_for(path)
+        out = output_path_for(path, self.s)
+        if self.s.subtitles_dir and not os.path.isdir(self.s.subtitles_dir):
+            raise FileNotFoundError(f"Папка субтитров и первых переводов недоступна: {self.s.subtitles_dir}")
         mode = existing or ("overwrite" if self.s.overwrite else getattr(self.s, "existing_mode", "skip"))
         if mode == "ask":
             mode = "skip"
@@ -754,11 +771,11 @@ class FileTranslator:
                 self.log(f"  Уже есть {os.path.basename(out)} — пропускаю")
                 return {"status": "skipped"}
             if mode == "alt":
-                target = alt_output_path(path)
+                target = alt_output_path(path, self.s)
 
         self._voices = self._timing = self._sync = None
         self._file_year = film_year(path)
-        out_ru = output_path_for(path)
+        out_ru = out
         self._voice_labels_path = (out_ru[:-len(".ru.srt")] if out_ru.endswith(".ru.srt")
                                    else os.path.splitext(out_ru)[0]) + ".voices.srt"
         src = load_source(path, self.s, self.log,
@@ -838,6 +855,7 @@ class FileTranslator:
             self.log(f"  Прежний перевод сохранён в копии: {saved}")
         src.output = target
         write_srt(src.output, cues, encoding=self.s.encoding)
+        remember_translation(self.s, src.output, path)
         try:
             os.remove(cache)
         except OSError:

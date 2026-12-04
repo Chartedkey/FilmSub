@@ -14,13 +14,14 @@ from .translator import film_title_hint, film_year
 
 
 class SearchDialog(tk.Toplevel):
-    def __init__(self, parent, source, api_key):
+    def __init__(self, parent, source, api_key, output_dir=""):
         super().__init__(parent)
         self.title('Английские субтитры · OpenSubtitles')
         self.transient(parent)
         self.minsize(690, 430)
         self.source = Path(source)
         self.saved = None
+        self.output_dir = output_dir
         self.client = None
         self.results = []
         self.inbox = queue.Queue()
@@ -207,7 +208,7 @@ class SearchDialog(tk.Toplevel):
 
     def _save(self, cues):
         try:
-            self.saved = save_subtitles(self.source, cues)
+            self.saved = save_subtitles(self.source, cues, self.output_dir)
         except (OSError, SubtitleSearchError) as exc:
             self.status.set(f'Не удалось сохранить SRT: {exc}')
             return

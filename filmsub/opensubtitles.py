@@ -173,10 +173,10 @@ def film_stem(source: Path) -> Path:
     return folder.parent if folder else source.with_suffix('')
 
 
-def save_subtitles(source: Path, cues) -> Path:
+def save_subtitles(source: Path, cues, output_dir: str = "") -> Path:
     stem = film_stem(source)
     # У диска SRT лежит в корне, рядом с BDMV / VIDEO_TS.
-    directory = stem if source.is_dir() else stem.parent
+    directory = Path(output_dir) if output_dir else (stem if source.is_dir() else stem.parent)
     name = stem.name
     content = build_srt(cues, use_translation=False).replace('\n', '\r\n').encode('utf-8-sig')
     for number in range(1, 1000):

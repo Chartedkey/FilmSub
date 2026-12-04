@@ -19,10 +19,12 @@ VIDEO_TYPES = "*.mkv *.mp4 *.avi *.m4v *.mov *.ts *.m2ts *.webm"
 class ReviewPanel(ttk.Frame):
     """on_check(en_path, ru_path) запускает проверку; on_stop() — останавливает."""
 
-    def __init__(self, master, on_check, on_stop, get_encoding, log=None, model_label=None):
+    def __init__(self, master, on_check, on_stop, get_encoding, log=None, model_label=None, get_settings=None, on_saved=None):
         super().__init__(master, padding=10)
         self.on_check, self.on_stop = on_check, on_stop
         self.get_encoding = get_encoding
+        self.get_settings = get_settings or (lambda: None)
+        self.on_saved = on_saved or (lambda out, source: None)
         self.log = log or (lambda t: None)
         self.model_label = model_label or (lambda: "")
         self.res: ReviewResult | None = None
@@ -148,7 +150,7 @@ class ReviewPanel(ttk.Frame):
             return
         self.v_en.set(f)
         if not self.v_ru.get():
-            variants = variant_choices(f)
+            variants = variant_choices(f, self.get_settings())
             if variants:
                 self.v_ru.set(max(variants, key=os.path.getmtime))
 
@@ -160,7 +162,7 @@ class ReviewPanel(ttk.Frame):
             return
         self.v_ru.set(f)
         if not self.v_en.get():
-            en = find_english_for(f)
+            en = find_english_for(f, self.get_settings())
             if en:
                 self.v_en.set(en)
 
@@ -320,12 +322,12 @@ class ReviewPanel(ttk.Frame):
             messagebox.showwarning("FilmSub", f"Не найден файл перевода:\n{self.res.ru_path}", parent=self)
             return
         try:
-            out, applied = apply_fixes(self.res, self.get_encoding())
+            settings = self.get_settings()
+            out, applied = apply_fixes(self.res, self.get_encoding(), settings.reviewed_dir if settings else "")
         except OSError as e:
             messagebox.showerror("FilmSub", f"Не удалось сохранить: {e}", parent=self)
             return
+        self.on_saved(out, self.res.source)
         update_saved(self.res)
         self.log(f"✔ Исправленный вариант сохранён: {out} (исправлений: {applied})")
-        messagebox.showinfo("FilmSub", f"Сохранено: {os.path.basename(out)}\n\nИсправлений: {applied}. "
-                                       f"Исходный перевод {os.path.basename(self.res.ru_path)} не изменён; "
-                                       "в Dune можно переключаться между вариантами.", parent=self)
+        messagebox.showinfo("FilmSub", f"Сохранено: {out}\n\nИсправлений: {applied}.", parent=self)

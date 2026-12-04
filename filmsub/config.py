@@ -44,6 +44,9 @@ class Settings:
     openrouter_management_key: str = ""  # только для чтения общего баланса, не для перевода
     review_model: str = ""         # модель OpenRouter для «Оценить перевод»
     save_voice_labels: bool = False  # сохранять Фильм.voices.srt с пометками [м]/[ж] для проверки
+    subtitles_dir: str = ""       # скачанные SRT и первоначальные переводы
+    reviewed_dir: str = ""        # исправленные переводы
+    translation_sources: dict = field(default_factory=dict)  # перевод → исходные субтитры или фильм
     video_map: dict = field(default_factory=dict)  # субтитры → фильм, указанный вручную
     skip_if_russian: bool = True
     encoding: str = "utf-8-sig"    # utf-8-sig (UTF-8 с BOM) или cp1251
@@ -56,6 +59,18 @@ class Settings:
     @property
     def model(self) -> str:
         return self.models.get(self.provider, "")
+
+
+def path_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def source_key(settings: Settings, path: str) -> str:
+    return path_key(settings.video_map.get(path_key(path), path))
+
+
+def remember_translation(settings: Settings, output: str, source: str) -> None:
+    settings.translation_sources[path_key(output)] = os.path.abspath(source)
 
 
 def settings_path() -> str:

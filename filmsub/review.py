@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 
 from .api import ApiError, ChatClient, Usage
-from .config import Settings, app_dir
+from .config import Settings, app_dir, path_key, source_key
 from .srt import Cue, ms_to_ts, read_srt, write_srt
 from .translator import (FileTranslator, Stopped, _split_name, film_title_hint, load_source,
                          output_path_for)
@@ -136,22 +136,34 @@ def align(en: list[Cue], ru: list[Cue]) -> list[int | None]:
     return out
 
 
-def variant_choices(source: str) -> list[str]:
-    """Русские файлы этого фильма: Фильм.ru.srt, Фильм.ru.v2.srt…"""
-    base, _ = _split_name(source)
-    out = []
-    main = output_path_for(source)
-    if os.path.exists(main):
-        out.append(main)
-    n = 2
-    while True:
-        p = f"{base}.ru.v{n}.srt"
-        if os.path.exists(p):
-            out.append(p)
-        elif n > 30:
-            break
-        n += 1
-    return out
+def variant_choices(source: str, settings: Settings | None = None) -> list[str]:
+    """Ищет первую версию и варианты в настроенных папках и рядом с исходником."""
+    main = output_path_for(source, settings)
+    old_main = output_path_for(source)
+    bases = [main, old_main]
+    if settings and settings.reviewed_dir:
+        bases.insert(1, os.path.join(settings.reviewed_dir, os.path.basename(main)))
+    out = {}
+    for path in bases:
+        if path in (main, old_main) and os.path.isfile(path):
+            out[path_key(path)] = path
+        stem = os.path.basename(path)[:-len(".ru.srt")]
+        pattern = re.compile(re.escape(stem) + r"\.ru\.v(\d+)\.srt$", re.I)
+        folder = os.path.dirname(path) or "."
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        variants = [(int(match[1]), name) for name in names if (match := pattern.fullmatch(name))]
+        for _, name in sorted(variants):
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate):
+                out[path_key(candidate)] = candidate
+    if settings:
+        key = source_key(settings, source)
+        return [path for path in out.values()
+                if source_key(settings, settings.translation_sources.get(path_key(path), source)) == key]
+    return list(out.values())
 
 
 def estimate(en: list[Cue], ru: list[Cue], info: dict | None) -> tuple[int, int, float | None]:
@@ -173,9 +185,13 @@ def estimate(en: list[Cue], ru: list[Cue], info: dict | None) -> tuple[int, int,
     return tin, tout, cost
 
 
-def find_english_for(ru_path: str) -> str | None:
+def find_english_for(ru_path: str, settings: Settings | None = None) -> str | None:
     """Для Фильм.ru.srt / Фильм.ru.v2.srt — фильм или английские субтитры рядом с тем же именем."""
     from .translator import VIDEO_EXT, find_sidecar_srt
+    if settings:
+        linked = settings.translation_sources.get(path_key(ru_path))
+        if linked and os.path.isfile(linked):
+            return linked
     base, _ = _split_name(ru_path)
     base = re.sub(r"\.ru\.v\d+$", "", base, flags=re.I)
     base = re.sub(r"\.(ru|rus|russian)$", "", base, flags=re.I)
@@ -183,7 +199,10 @@ def find_english_for(ru_path: str) -> str | None:
         for cand in (base + ext, base + ext.upper()):
             if os.path.exists(cand):
                 return cand
-    return find_sidecar_srt(base + ".mkv")
+    sidecar = find_sidecar_srt(base + ".mkv")
+    if not sidecar and settings and settings.subtitles_dir:
+        sidecar = find_sidecar_srt(os.path.join(settings.subtitles_dir, os.path.basename(base) + ".mkv"))
+    return sidecar
 
 
 def is_russian_file(path: str) -> bool:
@@ -437,7 +456,7 @@ tr.imp td:first-child {{ border-left:3px solid #d9534f; }} tr.minor td:first-chi
     return res.report
 
 
-def apply_fixes(res: ReviewResult, encoding: str = "utf-8-sig") -> tuple[str, int]:
+def apply_fixes(res: ReviewResult, encoding: str = "utf-8-sig", output_dir: str = "") -> tuple[str, int]:
     """Сохраняет принятые исправления новым вариантом (Фильм.ru.v2.srt…); исходник не трогается."""
     ru = read_srt(res.ru_path)
     n = 0
@@ -445,12 +464,13 @@ def apply_fixes(res: ReviewResult, encoding: str = "utf-8-sig") -> tuple[str, in
         if it.accepted and 0 <= it.idx < len(ru):
             ru[it.idx].text = it.fix
             n += 1
-    # новый вариант кладём рядом с проверенным русским файлом и под его именем
     base, _ = _split_name(res.ru_path)
     base = re.sub(r"\.ru\.v\d+$", "", base, flags=re.I)
     base = re.sub(r"\.(ru|rus|russian)$", "", base, flags=re.I)
+    if output_dir:
+        base = os.path.join(output_dir, os.path.basename(base))
     k = 2
-    while os.path.exists(f"{base}.ru.v{k}.srt"):
+    while os.path.lexists(f"{base}.ru.v{k}.srt"):
         k += 1
     out = f"{base}.ru.v{k}.srt"
     write_srt(out, ru, encoding=encoding)
